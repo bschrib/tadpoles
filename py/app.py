@@ -1,409 +1,240 @@
-import os
-import re
-import sys
-import pdb
-import time
-import shutil
-import pickle
-import logging
-import logging.config
-import imghdr
-import datetime
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["requests>=2.32"]
+# ///
+"""Download every photo and video Tadpoles has for your kids, at original quality.
 
-from random import randrange
-from getpass import getpass
-from os.path import abspath, dirname, join, isfile, isdir
+Uses the same private API as the Tadpoles mobile app. Folders and file names match
+leocov-dev/tadpoles-backup, so it can top up an archive made with that tool. Safe to
+re-run: files already saved are skipped. Exits non-zero if anything is missing.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
-import lxml.html
-from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException
-from xvfbwrapper import Xvfb
+
+BASE = "https://www.tadpoles.com"
+IMAGE_EXTS = {"jpg", "jpeg", "png", "heic", "gif", "webp", "tif", "tiff"}
+VIDEO_EXTS = {"mp4", "mov", "m4v", "3gp"}
+WORKERS = 4
+SESSION_FILE = Path(__file__).resolve().parent.parent / "state" / "session.json"
 
 
-# -----------------------------------------------------------------------------
-# Logging stuff
-# -----------------------------------------------------------------------------
-LOGGING_CONFIG = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'standard': {
-            'format': "%(asctime)s %(levelname)s %(module)s::%(funcName)s: %(message)s",
-            'datefmt': '%H:%M:%S'
-        }
-    },
-    'handlers': {
-        'app': {'level': 'DEBUG',
-                    'class': 'ansistrm.ColorizingStreamHandler',
-                    'formatter': 'standard'},
-        'default': {'level': 'ERROR',
-                    'class': 'ansistrm.ColorizingStreamHandler',
-                    'formatter': 'standard'},
-    },
-    'loggers': {
-        'default': {
-            'handlers': ['default'], 'level': 'ERROR', 'propagate': False
-        },
-         'app': {
-            'handlers': ['app'], 'level': 'DEBUG', 'propagate': True
-        },
-
-    },
-}
-logging.config.dictConfig(LOGGING_CONFIG)
-
-
-# -----------------------------------------------------------------------------
-# The scraper code.
-# -----------------------------------------------------------------------------
-class DownloadError(Exception):
+class ApiError(Exception):
     pass
 
 
-class Client:
-
-    COOKIE_FILE = "state/cookies.pkl"
-    ROOT_URL = "http://www.tadpoles.com/"
-    HOME_URL = "https://www.tadpoles.com/parents"
-    MIN_SLEEP = 1
-    MAX_SLEEP = 6
-
-    def __init__(self):
-        self.init_logging()
-
-    def init_logging(self):
-        logger = logging.getLogger('app')
-        self.info = logger.info
-        self.debug = logger.debug
-        self.warning = logger.warning
-        self.critical = logger.critical
-        self.exception = logger.exception
-
-    def __enter__(self):
-        self.info("Starting xvfb display")
-        self.vdisplay = Xvfb()
-        self.vdisplay.start()
-        self.info("Starting browser")
-        self.br = self.browser = webdriver.Firefox()
-        self.br.implicitly_wait(10)
-        return self
-
-    def __exit__(self, *args):
-        self.info("Shutting down browser")
-        self.browser.quit()
-        self.info("Shutting down xfvb display")
-        self.vdisplay.stop()
-
-    def sleep(self, minsleep=None, maxsleep=None):
-        self.info("Executing sleep")
-        _min = minsleep or self.MIN_SLEEP
-        _max = maxsleep or self.MAX_SLEEP
-        duration = randrange(_min * 100, _max * 100) / 100.0
-        self.debug('Sleeping %r' % duration)
-        time.sleep(duration)
-
-    def navigate_url(self, url):
-        self.info("Executing navigate_url")
-        self.info("Navigating to %r", url)
-        self.br.get(url)
-
-    def load_cookies(self):
-        self.info("Executing load_cookies")
-        if not isdir('state'):
-            os.mkdir('state')
-        with open(self.COOKIE_FILE, "rb") as f:
-            self.cookies = pickle.load(f)
-
-    def dump_cookies(self):
-        self.info("Executing dump_cookies")
-        with open(self.COOKIE_FILE,"wb") as f:
-            pickle.dump(self.br.get_cookies(), f)
-
-    def add_cookies_to_browser(self):
-        self.info("Executing add_cookies_to_browser")
-        for cookie in self.cookies:
-            if self.br.current_url.strip('/').endswith(cookie['domain']):
-                self.br.add_cookie(cookie)
-
-    def requestify_cookies(self):
-        self.info("Executing requestify_cookies")
-        # Cookies in the form reqeusts expects.
-        self.info("Transforming the cookies for requests lib.")
-        self.req_cookies = {}
-        for s_cookie in self.cookies:
-            self.req_cookies[s_cookie["name"]] = s_cookie["value"]
-
-    def switch_windows(self):
-        '''Switch to the other window.'''
-        self.info("Executing switch_windows")
-        all_windows = set(self.br.window_handles)
-        self.info("Displaying all_windows")
-        self.info(all_windows)
-        current_window = set([self.br.current_window_handle])
-        self.info("Displaying current_window")
-        self.info(current_window)
-        other_window = (all_windows - current_window).pop()
-        self.info("Displaying other_window")
-        self.info(other_window)
-        self.info("Performing switch to other_window")
-        self.br.switch_to.window(other_window)
-
-    def do_login(self):
-        # Navigate to login page.
-        self.info("Executing do_login")
-        self.br.find_element_by_id("login-button").click()
-        self.br.find_element_by_class_name("tp-block-half").click()
-        self.br.find_element_by_class_name("other-login-button").click()
-        main_window = self.br.current_window_handle
-        self.info("Displaying main_window")
-        self.info(main_window)
-        self.main_window = self.br.current_window_handle
-        self.info("Current main_window is")
-        self.info(self.br.current_url)
-
-        # Enter email.
-        self.info("  Sending username.")
-        email = self.br.find_element_by_css_selector(".controls input[type='text']")
-        email.send_keys(input("Enter email: "))
-
-        # Enter password.
-        self.info("  Sending password.")
-        passwd = self.br.find_element_by_css_selector(".controls input[type='password']")
-        passwd.send_keys(input("Enter password: "))
-
-        # Click "submit".
-        self.info("Sleeping 2 seconds.")
-        self.sleep(minsleep=2)
-        self.info("Clicking 'sumbit' button.")
-        self.br.find_element_by_css_selector(".tp-left-contents .btn-primary").click()
-        self.sleep(minsleep=2)
-        self.info("New url")
-        self.info(self.br.current_url)
-
-    def do_google_login(self):
-        # Navigate to login page.
-        self.info("Executing do_google_login")
-        self.br.find_element_by_id("login-button").click()
-        self.br.find_element_by_class_name("tp-block-half").click()
-        self.main_window = self.br.current_window_handle
-
-        for element in self.br.find_elements_by_tag_name("img"):
-            if "btn-google.png" in element.get_attribute("src"):
-                self.info(element)
-                self.info("Clicking Google Button.")
-                element.click()
-
-        #self.info(self.br.find_element_by_xpath('//img[@data-bind="click:loginGoogle"]').get_attribute('innerHTML'))
-        #self.br.find_element_by_class_name("other-login-button").click()
-
-        # Sleeping really quick.
-        self.info("Sleeping 2 seconds.")
-        self.sleep(minsleep=2)
-
-        # Focus on the google auth popup.
-        self.switch_windows()
-
-        # Enter email.
-        email = self.br.find_element_by_id("identifierId")
-        email.send_keys(input("Enter email: "))
-        #email.submit()
-        self.br.find_element_by_id("identifierNext").click()
-
-        self.info("Sleeping 5 seconds.")
-        self.sleep(minsleep=5)
-
-        # Enter password.
-        password = self.br.find_element_by_css_selector("input[type=password]")
-        password.send_keys(getpass("Enter password:"))
-        #password.submit()
-        self.br.find_element_by_id("passwordNext").click()
-
-        self.info("Sleeping 2 seconds.")
-        self.sleep(minsleep=2)
-
-        # 2FA can hopefully be handled by push notification on modern phones/apps
-        self.info("Sleeping 5 seconds.")
-        self.sleep(minsleep=5)
-
-        # Switch back to tadpoles
-        self.info("Switching back to main_window")
-        self.br.switch_to.window(self.main_window)
-
-    def iter_monthyear(self):
-        '''Yields pairs of xpaths for each year/month tile on the
-        right hand side of the user's home page.
-        '''
-        self.info("Executing iter_monthyear")
-        month_xpath_tmpl = '//*[@id="app"]/div[3]/div[1]/ul/li[%d]/div/div/div/div/span[%d]'
-        month_index = 1
-        #self.info("The month_xpath_tmpl is {}".format(month_xpath_tmpl))
-        #self.info("The month_index is {}".format(month_index))
-        while True:
-            month_xpath = month_xpath_tmpl % (month_index, 1)
-            year_xpath = month_xpath_tmpl % (month_index, 2)
-            #self.info("The month_xpath is {}".format(month_xpath))
-            #self.info("The year_xpath is {}".format(year_xpath))
-
-            # Go home if not there already.
-            if self.br.current_url != self.HOME_URL:
-                self.info("Navigating to {} for iter_monthyear function".format(self.HOME_URL))
-                self.navigate_url(self.HOME_URL)
-            try:
-                # Find the next month and year elements.
-                month = self.br.find_element_by_xpath(month_xpath)
-                self.info("The month is {}".format(month))
-                year = self.br.find_element_by_xpath(year_xpath)
-                self.info("The year is {}".format(year))
-            except NoSuchElementException:
-                # We reached the end of months on the profile page.
-                self.warning("No months left to scrape. Stopping.")
-                sys.exit(0)
-
-            self.month = month
-            self.year = year
-            yield month, year
-
-            month_index += 1
-
-    def iter_urls(self):
-        '''Find all the image urls on the current page.
-        '''
-        # For each month on the dashboard...
-        self.info("Executing iter_urls")
-        for month, year in self.iter_monthyear():
-            # Navigate to the next month.
-            month.click()
-            self.warning("Getting urls for month: %r" % month.text)
-            self.sleep(minsleep=2)
-            re_url = re.compile('\("([^"]+)')
-            for div in self.br.find_elements_by_xpath("//div[@class='well left-panel pull-left']/ul/li/div"):
-                url = re_url.search(div.get_attribute("style"))
-                if not url:
-                    continue
-                url = url.group(1)
-                url = url.replace('thumbnail=true', '')
-                url = url.replace('&thumbnail=true', '')
-                url = 'https://www.tadpoles.com' + url
-                daymonth = div.find_element_by_xpath("./div/div[@class='header note mask']/span[@class='name']/span").text
-                dayarray = daymonth.split('/')
-                day = format(int(dayarray[1]), '02d')
-                yield url, day
-
-    def save_image(self, url, day):
-        '''Save an image locally using requests.
-        '''
-
-        # Make the local filename.
-        self.info("Executing save_image")
-        _, key = url.split("key=")
-        filename_parts = ['img', self.year.text, self.month.text, '%s']
-        filename_base = abspath(join(*filename_parts) % key)
-        filename = filename_base + '.jpg'
-
-        # Only download if the file doesn't already exist.
-        if isfile(filename):
-            self.debug("Already downloaded: %s" % filename)
-            return
-        elif isfile(filename_base + '.png'):
-            self.debug("Already downloaded: %s.png" % filename_base)
-            return
-        elif isfile(filename_base + '.jpeg'):
-            self.debug("Already downloaded: %s.jpeg" % filename_base)
-            return
-        elif isfile(filename_base + '.mp4'):
-            self.debug("Already downloaded: %s.mp4" % filename_base)
-            return
-        else:
-            self.info("Saving: %s" % filename)
-            self.sleep()
-
-        # Make sure the parent dir exists.
-        dr = dirname(filename)
-        if not isdir(dr):
-            os.makedirs(dr)
-
-        # Download it with requests.
-        resp = requests.get(url, cookies=self.req_cookies, stream=True)
-        if resp.status_code == 200:
-            with open(filename, 'wb') as f:
-                for chunk in resp.iter_content(1024):
-                    f.write(chunk)
-        else:
-            msg = 'Error (%r) downloading %r'
-            raise DownloadError(msg % (resp.status_code, url))
-
-        ## set date for exif
-        months = dict(jan="01", feb="02", mar="03", apr="04", may="05", jun="06", jul="07", aug="08", sep="09", oct="10", nov="11", dec="12")
-        yearmonth = self.year.text + ':' + months[self.month.text] + ':' + day + ' 12:00:00'
-        ## check if the file is actually a png
-        imgtype = imghdr.what(filename)
-        timeNow = datetime.datetime.now()
-        uniqueFileName = timeNow.strftime("%H%M%S%f")
-        newFileName = os.path.abspath(os.path.join(filename_base, os.pardir)) + '/' + yearmonth.replace(':','').replace(' 120000','') + '_tadpoles_' + uniqueFileName
-        # Get away from cases for each filetype and just build it for any type
-        if imgtype:
-            self.info("  File is a {} - renaming".format(imgtype))
-            os.rename(filename, newFileName + '.' + imgtype)
-            filename = newFileName + '.' + imgtype
-            command = 'exiftool -overwrite_original "-AllDates=' + yearmonth + '" "' + filename + '"'
-            self.info("  Adding exif: %s" % command)
-            os.system(command)
-
-    def download_images(self):
-        '''Login to tadpoles.com and download all user's images.
-        '''
-        self.info("Executing download_images")
-        self.navigate_url(self.ROOT_URL)
-
+def request(session, method, path, **kwargs):
+    """Call Tadpoles, retrying dropped connections, rate limits and server errors."""
+    for attempt in range(5):
         try:
-            self.load_cookies()
-        except FileNotFoundError:
-
-            login_type = None
-            while login_type is None:
-                input_value = input("Login Type - [G]oogle or [E]mail/password: ")
-                if input_value == 'G' or input_value == 'g':
-                    login_type = 'google'
-                    self.info("Doing Google login...")
-                    self.do_google_login()
-                elif input_value == "E" or input_value == "e":
-                    login_type = 'email'
-                    self.info("Doing Email login...")
-                    self.do_login()
-                else:
-                    self.info("-- Invalid choice entered - please choose 'G' or 'E'")
-
-            self.dump_cookies()
-            self.load_cookies()
-            self.add_cookies_to_browser()
-            self.navigate_url(self.HOME_URL)
+            resp = session.request(method, BASE + path, timeout=120, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            error = type(exc).__name__
         else:
-            self.add_cookies_to_browser()
-            self.navigate_url(self.HOME_URL)
-
-        # Get the cookies ready for requests lib.
-        self.requestify_cookies()
-
-        for url in self.iter_urls():
-            try:
-                self.save_image(url[0], url[1])
-            except DownloadError as exc:
-                self.exception(exc)
-
-    def main(self):
-        self.info("Executing main")
-        with self as client:
-            try:
-                client.download_images()
-            except Exception as exc:
-                self.exception(exc)
+            if resp.ok:
+                return resp
+            error = f"HTTP {resp.status_code}"
+            if resp.status_code != 429 and resp.status_code < 500:
+                break
+        if attempt < 4:
+            time.sleep(2**attempt)
+    raise ApiError(f"{method} {path}: {error}")
 
 
-def download_images():
-    Client().main()
+def login(session, email, password):
+    request(session, "POST", "/auth/login",
+            data={"service": "tadpoles", "email": email, "password": password})
+
+
+def sign_in(session, tz):
+    """Reuse the saved session if it still works, else log in with the env credentials."""
+    if SESSION_FILE.exists():
+        session.cookies.update(json.loads(SESSION_FILE.read_text()))
+        try:
+            return request(session, "GET", "/remote/v1/parameters").json()
+        except ApiError:
+            session.cookies.clear()
+    try:
+        email, password = os.environ["TADPOLES_EMAIL"], os.environ["TADPOLES_PASSWORD"]
+    except KeyError as exc:
+        sys.exit(f"no working saved session; set {exc.args[0]}")
+    login(session, email, password)
+    admit(session, tz)
+    params = request(session, "GET", "/remote/v1/parameters").json()
+    SESSION_FILE.parent.mkdir(exist_ok=True)
+    SESSION_FILE.touch(mode=0o600)
+    SESSION_FILE.write_text(json.dumps(session.cookies.get_dict()))
+    return params
+
+
+def admit(session, tz):
+    """Swap the login cookie for one the rest of the API accepts."""
+    request(session, "POST", "/remote/v1/athome/admit", data={
+        "state": "client", "os_name": "iphone", "app_version": "8.10.24",
+        "ostype": "64bit", "tz": tz, "battery_level": "-1", "locale": "en",
+        "logged_in": "0", "v": "2",
+        "mac": "00000000-0000-0000-0000-000000000000",
+        "device_id": "00000000-0000-0000-0000-000000000000",
+    })
+
+
+def fetch_events(session, earliest, latest):
+    events, cursor = [], ""
+    while True:
+        page = request(session, "GET", "/remote/v1/events", params={
+            "num_events": 100, "state": "client", "direction": "range",
+            "earliest_event_time": int(earliest), "latest_event_time": int(latest),
+            "cursor": cursor,
+        }).json()
+        events += page["events"]
+        print(f"\r{len(events)} events", end="", flush=True)
+        cursor = page.get("cursor")
+        if not cursor:
+            print()
+            return events
+
+
+def list_media(events, default_tz):
+    """One entry per distinct attachment, oldest first."""
+    media = {}
+    for event in sorted(events, key=lambda e: e["event_time"]):
+        # Monthly curriculum newsletters: a Tadpoles logo and stock videos, no kids.
+        if event["type"] == "FamilyReport":
+            continue
+        taken = datetime.fromtimestamp(event["event_time"], timezone.utc)
+        child = event.get("parent_member_display") or ""
+        for attachment in event.get("new_attachments") or []:
+            media.setdefault(attachment["key"], {
+                "key": attachment["key"],
+                "event": event["key"],
+                "taken": taken.astimezone(ZoneInfo(event.get("tz") or default_tz)),
+                "comment": event.get("comment") or "",
+                "folder": f"{taken:%Y/%Y-%m-%d}",
+                "name": f"{taken:%Y%m%d%H%M%S}_{child.replace('/', '-')}",
+            })
+    # Two photos of one child in the same second would overwrite each other.
+    names = Counter(m["name"] for m in media.values())
+    for m in media.values():
+        if names[m["name"]] > 1:
+            m["name"] += "_" + hashlib.sha256(m["key"].encode()).hexdigest()[:8]
+    return list(media.values())
+
+
+def saved_names(out):
+    return {p.stem for p in out.rglob("*") if p.suffix.lower()[1:] in IMAGE_EXTS | VIDEO_EXTS}
+
+
+def exiftool(*args):
+    return subprocess.run(["exiftool", *args], capture_output=True, text=True)
+
+
+def write_metadata(path, ext, item):
+    """Set the capture date and caption. Pixels and any existing photo tags are kept."""
+    taken = item["taken"]
+    local = f"{taken:%Y:%m:%d %H:%M:%S}"
+    offset = taken.isoformat()[-6:]
+    if ext in IMAGE_EXTS:
+        args = ["-wm", "cg", f"-AllDates={local}", f"-OffsetTimeOriginal={offset}"]
+        caption = "-XMP-dc:Description="
+    else:
+        utc = f"{taken.astimezone(timezone.utc):%Y:%m:%d %H:%M:%S}"
+        args = [f"-{tag}={utc}" for tag in (
+            "QuickTime:CreateDate", "QuickTime:ModifyDate",
+            "TrackCreateDate", "MediaCreateDate")]
+        args.append(f"-Keys:CreationDate={local}{offset}")
+        caption = "-Keys:Description="
+    if item["comment"]:
+        args.append(caption + item["comment"])
+    result = exiftool("-q", "-overwrite_original", *args, str(path))
+    if result.returncode:
+        print(f"\nno metadata written to {path.name}: {result.stderr.strip()}")
+
+
+def download(session, item, out, tmp):
+    resp = request(session, "GET", "/remote/v1/obj_attachment",
+                   params={"obj": item["event"], "key": item["key"]})
+    local = tmp / item["name"]
+    local.write_bytes(resp.content)
+
+    # Tadpoles' mime types are unreliable (PNGs labelled jpeg), so ask the bytes.
+    ext = exiftool("-s3", "-FileTypeExtension", str(local)).stdout.strip().lower()
+    if ext not in IMAGE_EXTS | VIDEO_EXTS:
+        raise ApiError(f"got {ext or 'unrecognised data'}, not a photo or video")
+    write_metadata(local, ext, item)
+    os.utime(local, (item["taken"].timestamp(),) * 2)
+
+    # Copy then rename, so an interrupted run never leaves a half-written photo.
+    folder = out / item["folder"]
+    folder.mkdir(parents=True, exist_ok=True)
+    part = folder / (item["name"] + ".part")
+    shutil.copy2(local, part)
+    part.rename(folder / f"{item['name']}.{ext}")
+    local.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("output", type=Path, help="folder that holds the year folders")
+    parser.add_argument("--tz", default="America/New_York",
+                        help="timezone for events that don't carry one")
+    parser.add_argument("--limit", type=int, help="only fetch the newest N files")
+    args = parser.parse_args()
+
+    session = requests.Session()
+    try:
+        params = sign_in(session, args.tz)
+        events = fetch_events(session, params["first_event_time"], time.time())
+    except ApiError as exc:
+        sys.exit(f"Tadpoles: {exc}")
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    # Dated, because Tadpoles drops a child's whole history once they leave: a later
+    # run can return less than this one did.
+    log = args.output / f"events-{datetime.now():%Y-%m-%d}.json"
+    log.write_text(json.dumps(events, indent=1))
+
+    media = list_media(events, args.tz)
+    if args.limit:
+        media = media[-args.limit:]
+    already = saved_names(args.output)
+    todo = [m for m in media if m["name"] not in already]
+    print(f"{len(media)} photos and videos, {len(media) - len(todo)} already saved")
+
+    def fetch(item):
+        try:
+            download(session, item, args.output, tmp)
+        except (ApiError, OSError, requests.RequestException) as exc:
+            return f"{item['name']}: {exc}"
+
+    errors = []
+    with tempfile.TemporaryDirectory() as tmpdir, ThreadPoolExecutor(WORKERS) as pool:
+        tmp = Path(tmpdir)
+        for done, error in enumerate(pool.map(fetch, todo), 1):
+            if error:
+                errors.append(error)
+            print(f"\r{done}/{len(todo)}", end="", flush=True)
+    print()
+
+    already = saved_names(args.output)
+    missing = [m for m in media if m["name"] not in already]
+    print(f"saved {len(media) - len(missing)} of {len(media)} to {args.output}")
+    if missing:
+        print("\n".join(errors))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    download_images()
-
+    main()
